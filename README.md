@@ -1,331 +1,473 @@
-![Market Analytics Lakehouse Architecture](./images/market_analytics_architecture.svg)
+# Market Analytics Lakehouse on Azure Databricks
 
-*Figure: End-to-end architecture - sources, ingestion, Bronze / Silver / Gold layers, audit-watermark control, monitoring and consumption. Image file: `images/market_analytics_architecture.svg`.*
+![Databricks](https://img.shields.io/badge/Databricks-Lakehouse-FF3621?logo=databricks&logoColor=white)
+![Azure](https://img.shields.io/badge/Azure-ADLS%20Gen2%20%7C%20SQL%20DB-0078D4?logo=microsoftazure&logoColor=white)
+![Delta Lake](https://img.shields.io/badge/Delta%20Lake-Medallion-00ADD8)
+![Unity Catalog](https://img.shields.io/badge/Unity%20Catalog-Governed-1B3139)
 
-# Market Analytics Lakehouse - Project README
+An end-to-end **Medallion Architecture** (Bronze, Silver, Gold) data platform built on **Azure Databricks** that ingests daily agricultural market (mandi) pricing data for India, cleans and types it into Delta tables, and models it into a **Gold star schema** ready for BI and analytics. Every load is **incremental** and **audited** through a watermark/process-run log table, and the whole flow is orchestrated with a **Lakeflow Job**.
 
-End-to-end Databricks lakehouse that ingests daily agricultural market pricing data (Indian mandi prices) and reference master data from Azure sources, lands it in a **Bronze** layer on ADLS Gen2, cleans and types it into a **Silver** Delta table, and models it into a **Gold** star schema (dimensions + fact) for reporting. All loads are incremental and audited through a process-run log table.
-
-| Item | Value |
-| --- | --- |
-| Owner | Abhishek Singh (arya651999@gmail.com) |
-| Unity Catalog | `market-analytics-catalog` |
-| Storage account | `stoageformarketanalytics` (ADLS Gen2, container `bronze`) |
-| Compute | Serverless (notebooks and job) |
-| Orchestration | Lakeflow Job `Daily_Ingestion_HTTP_Price_Analytics` (every 2 hours) |
-| Last README update | 2026-12-26 |
+---
 
 ## Table of Contents
-1. Architecture Overview
-2. Workspace Folder Structure
-3. Data Sources
-4. Unity Catalog Objects (Schemas and Tables)
-5. One-Time Setup (DDL Queries)
-6. Ingestion Layer (Source to Bronze)
-7. Transformation Layer (Bronze to Silver)
-8. Gold Layer (Reporting Star Schema)
-9. Incremental Load and Audit Framework
-10. Orchestration (Lakeflow Job)
-11. Monitoring and Alerts
-12. How to Run the Project
-13. Current Status, Known Issues and Recommendations
-14. Roadmap / Next Steps
 
-## 1. Architecture Overview
+1. [Highlights](#highlights)
+2. [Architecture](#architecture)
+3. [Tech Stack](#tech-stack)
+4. [Repository Structure](#repository-structure)
+5. [Data Sources](#data-sources)
+6. [Data Model](#data-model)
+7. [Pipeline Walkthrough](#pipeline-walkthrough)
+8. [Incremental Load and Audit Framework](#incremental-load-and-audit-framework)
+9. [Orchestration](#orchestration)
+10. [Getting Started](#getting-started)
+11. [Data Quality Checks](#data-quality-checks)
+12. [Current Status](#current-status)
+13. [Known Limitations and Improvements](#known-limitations-and-improvements)
+14. [Roadmap](#roadmap)
+15. [Author](#author)
+16. [License](#license)
 
-The project follows the **Medallion Architecture** (Bronze -> Silver -> Gold).
+---
 
+## Highlights
 
-**Key design principles**
-* Bronze keeps raw data as strings (schema-on-read, no data loss).
-* Silver applies data types, date parsing and audit columns (`LAKEHOUSE_INSERTED_DATE`, `LAKEHOUSE_UPDATED_DATE`).
-* Gold holds conformed dimensions with running surrogate IDs and a fact table keyed by those IDs.
-* Incremental processing uses a **watermark** pattern: each process reads only rows newer than its last successful run recorded in `deltalakehouserun`.
+* **Multi-source ingestion**: daily CSV files over HTTP (Azure Blob) plus 5 reference tables from Azure SQL Database via JDBC.
+* **Medallion layers** on ADLS Gen2 and Unity Catalog: raw Bronze, typed Silver, dimensional Gold.
+* **Star schema** with 5 conformed dimensions (Date, State, Market, Product, Variety) and a daily pricing fact table.
+* **Surrogate key generation** that continues from the existing `MAX(ID)` so re-runs never create duplicate dimension members.
+* **Watermark-based incremental processing** at every layer, driven by a single audit table.
+* **Lakeflow Job DAG** chaining ingestion, Silver transformation and dimension loads.
+* **Lakehouse Monitoring** on the process-run log table.
 
-## 2. Workspace Folder Structure
-
-Root: `/Users/arya651999@gmail.com`
-
-| Path | Type | Purpose |
+| Layer | Table(s) | Rows (Dec 2026) |
 | --- | --- | --- |
-| `README_Market_Analytics_Lakehouse` | Notebook | This document |
-| `prerequisite_single_run` | SQL query | Creates `process_run_logs` schema and `deltalakehouserun` audit table (run once) |
-| `bronze_layer_table` | SQL query | Creates `bronze` schema and external CSV table `bronze.daily_pricing` |
-| `delta_table_silver` | SQL query | Creates `silver` schema and Delta table `silver.daily_pricing_silver` |
-| `gold_layer` | SQL query | Creates `gold` schema with all dimension and fact tables |
-| `Ingestion/capturing-dailydata-HTTP` | Notebook | Production ingest of daily pricing CSV from HTTP into Bronze (used by job) |
-| `Ingestion/capturing-dailydata-HTTP_cloned` | Notebook | Dev/test copy of the ingest notebook (not used by job) |
-| `Ingestion/Ingest-Price-ReferenceDB-datasource` | Notebook | Parameterised JDBC ingest of reference master data into Bronze (JSON) |
-| `Transformations/Trasnsformation_01_csv_to_DeltaTable` | Notebook | Bronze -> Silver incremental load with type casting |
-| `Transformations/New Notebook 2026-12-26 03:20:00` | Notebook | Work-in-progress: Silver -> Gold dimension load (`REPORTING_DIM_STATE_GOLD`) |
-| `databricks_lakehouse_monitoring/...process_run_log/` | Dashboard | Auto-generated Lakehouse Monitoring dashboard for `process_run_log` |
-| `Drafts/New Alert 2026-12-22 01:12:44` | Alert (draft) | SQL alert draft |
+| Bronze | `bronze.daily_pricing` | ~1.35 M |
+| Silver | `silver.daily_pricing_silver` | ~528 K |
+| Gold | 5 dimensions + `reporting_fact_daily_pricing_gold` | ~528 K fact rows |
 
-## 3. Data Sources
+---
 
-### 3.1 Daily Market Pricing (HTTP CSV)
-* **Location:** `https://retailpricing.blob.core.windows.net/labs/lab1/PW_MW_DR_<ddMMyyyy>.csv` (one file per pricing day, e.g. `PW_MW_DR_01012023.csv`).
-* **Format:** CSV with header.
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Sources
+        A[Azure Blob<br/>Daily pricing CSV over HTTP<br/>PW_MW_DR_ddMMyyyy.csv]
+        B[Azure SQL Database<br/>schema masterdata<br/>5 reference tables]
+    end
+
+    subgraph Bronze["Bronze - ADLS Gen2 (raw)"]
+        C[daily-pricing/csv<br/>bronze.daily_pricing<br/>external CSV table]
+        D[Reference JSON folders<br/>market_address, country_profile,<br/>domestic_product_codes,<br/>exchange_rates, global_item_codes]
+    end
+
+    subgraph Silver["Silver - Delta (typed)"]
+        E[silver.daily_pricing_silver]
+        S[Dimension staging tables<br/>reporting_dim_*_stage_1/2/3]
+    end
+
+    subgraph Gold["Gold - Delta (star schema)"]
+        F[reporting_dim_date_gold]
+        G[reporting_dim_state_gold]
+        H[reporting_dim_market_gold]
+        I[reporting_dim_product_gold]
+        J[reporting_dim_variety_gold]
+        K[reporting_fact_daily_pricing_gold]
+    end
+
+    L[(process_run_logs.deltalakehouserun<br/>audit + watermark)]
+
+    A -- pandas read_csv --> C
+    B -- Spark JDBC --> D
+    C -- type casting + incremental filter --> E
+    E --> S --> G & H & I & J
+    F & G & H & I & J --> K
+    E -- dimension lookups --> K
+    C -.-> L
+    E -.-> L
+    K -.-> L
+```
+
+**Design principles**
+
+* **Bronze** keeps data exactly as received (all strings, schema-on-read) so nothing is lost.
+* **Silver** applies data types, date parsing and lakehouse audit columns (`LAKEHOUSE_INSERTED_DATE`, `LAKEHOUSE_UPDATED_DATE`).
+* **Gold** holds conformed dimensions with running surrogate IDs and a fact table keyed by those IDs.
+* **Incremental by default**: every step reads only rows newer than its last successful run recorded in the audit table.
+
+---
+
+## Tech Stack
+
+| Area | Technology |
+| --- | --- |
+| Compute | Azure Databricks Serverless (notebooks and jobs) |
+| Storage | Azure Data Lake Storage Gen2 |
+| Table format | Delta Lake (Silver, Gold), external CSV (Bronze) |
+| Governance | Unity Catalog (`market-analytics-catalog`) |
+| Languages | PySpark, Spark SQL, pandas |
+| Sources | Azure Blob Storage (HTTP), Azure SQL Database (JDBC) |
+| Orchestration | Lakeflow Jobs |
+| Monitoring | Databricks Lakehouse Monitoring, job email notifications |
+| Version control | Databricks Git folders + GitHub |
+
+---
+
+## Repository Structure
+
+```
+Market-Analytics-Azure-Databricks-/
+|-- README.md
+|-- LICENSE
+|-- Ingest-Price-ReferenceDB-datasource      # Azure SQL reference tables -> Bronze (JSON)
+|-- setup/                                   # one-time DDL (saved SQL queries)
+|   |-- prerequisite_single_run.sql          # process_run_logs schema + audit table
+|   |-- bronze_layer_table.sql               # bronze schema + external CSV table
+|   |-- delta_table_silver.sql               # silver schema + Delta table
+|   `-- gold_layer.sql                       # gold schema + 5 dims + fact
+|-- Ingestion/
+|   `-- capturing-dailydata-HTTP             # daily CSV (HTTP) -> Bronze
+`-- Transformations/
+    |-- Trasnsformation_01_csv_to_DeltaTable # Bronze -> Silver
+    |-- Notebook_dim_date                    # Gold date dimension
+    |-- Notebook_dimstate                    # Gold state dimension
+    |-- Notebook_dimMarket                   # Gold market dimension
+    |-- Notebook_dimproduct                  # Gold product dimension
+    |-- Notebook_dimvariety                  # Gold variety dimension
+    `-- Notebook_reporting_fact_table        # Gold fact table
+```
+
+---
+
+## Data Sources
+
+### 1. Daily market pricing (CSV over HTTP)
+
+* **URL pattern:** `https://retailpricing.blob.core.windows.net/labs/lab1/PW_MW_DR_<ddMMyyyy>.csv` (one file per pricing day).
 * **Grain:** one row per pricing date x state x market x product x variety.
 
-| Column | Description | Raw type (pandas) |
-| --- | --- | --- |
-| `DATE_OF_PRICING` | Pricing date (`dd/MM/yyyy`) | string |
-| `ROW_ID` | Source row identifier | long |
-| `STATE_NAME` | Indian state | string |
-| `MARKET_NAME` | Market (mandi) name | string |
-| `PRODUCTGROUP_NAME` | Product group (e.g. Fruits, Vegetables) | string |
-| `PRODUCT_NAME` | Commodity name | string |
-| `VARIETY` | Commodity variety | string |
-| `ORIGIN` | Origin code (e.g. `NR`) | string |
-| `ARRIVAL_IN_TONNES` | Arrival quantity in tonnes | string |
-| `MINIMUM_PRICE` | Minimum price | string |
-| `MAXIMUM_PRICE` | Maximum price | string |
-| `MODAL_PRICE` | Most frequent (modal) price | double |
-
-### 3.2 Reference Master Data (Azure SQL Database)
-* **Server / DB:** `asqludacoursesserver.database.windows.net` / `asqludacourses`, read via Spark JDBC (SQL Server driver).
-* **Tables (schema `masterdata`):** `market_address`, `country_profile`, `domestic_product_codes`, `exchange_rates`, `global_item_codes`.
-* Landed as JSON (full overwrite) in the Bronze container, one folder per table.
-
-## 4. Unity Catalog Objects (Schemas and Tables)
-
-Catalog: `market-analytics-catalog` (note: the hyphenated name must always be quoted with backticks).
-
-| Schema | Table | Type / Format | Description | Rows (2026-12-26) |
-| --- | --- | --- | --- | --- |
-| `bronze` | `daily_pricing` | External / CSV | Raw daily pricing, all columns as string, plus `arriving_time` and `ingested_time` timestamps | 978,652 |
-| `silver` | `daily_pricing_silver` | Managed / Delta | Typed and cleaned pricing data with lakehouse audit columns | 154,524 |
-| `silver` | `reporting_dim_state_stage_1` | Managed / Delta | Staging table: distinct new state names for the state dimension load | - |
-| `gold` | `reporting_dim_date_gold` | Managed / Delta | Date dimension (`CALENDAR_DATE`, `DATE_ID`) | 0 |
-| `gold` | `reporting_dim_state_gold` | Managed / Delta | State dimension (`STATE_NAME`, `STATE_ID`) | 0 |
-| `gold` | `reporting_dim_market_gold` | Managed / Delta | Market dimension (`MARKET_NAME`, `MARKET_ID`) | 0 |
-| `gold` | `reporting_dim_product_gold` | Managed / Delta | Product dimension (`PRODUCTGROUP_NAME`, `PRODUCT_NAME`, `PRODUCT_ID`) | 0 |
-| `gold` | `reporting_dim_variety_gold` | Managed / Delta | Variety dimension (`VARIETY`, `VARIETY_ID`) | 0 |
-| `gold` | `reporting_fact_daily_pricing_gold` | Managed / Delta | Fact table with dimension IDs and price/arrival measures | 0 |
-| `process_run_logs` | `deltalakehouserun` | Managed / Delta | Audit and watermark table for every process run | 85 |
-| `process_run_logs` | `process_run_log` | Managed / Delta | Monitored log table (Lakehouse Monitoring) | 0 |
-| `process_run_logs` | `process_run_log_profile_metrics` / `_drift_metrics` | Managed / Delta | Metric tables generated by Lakehouse Monitoring | - |
-
-### 4.1 Silver schema: `silver.daily_pricing_silver`
-| Column | Type | Derivation from Bronze |
-| --- | --- | --- |
-| `DATE_OF_PRICING` | string (stores date value) | `to_date(DATE_OF_PRICING, 'dd/MM/yyyy')` |
-| `ROW_ID` | int | `CAST(ROW_ID AS INT)` |
-| `STATE_NAME`, `MARKET_NAME`, `PRODUCTGROUP_NAME`, `PRODUCT_NAME`, `VARIETY`, `ORIGIN` | string | as-is |
-| `ARRIVAL_IN_TONNES` | decimal(10,2) | `try_cast` |
-| `MINIMUM_PRICE`, `MAXIMUM_PRICE` | decimal(36,2) | `try_cast` |
-| `MODAL_PRICE` | decimal(36,2) | `cast` |
-| `LAKEHOUSE_INSERTED_DATE` | timestamp | `current_timestamp()` |
-| `LAKEHOUSE_UPDATED_DATE` | timestamp | `current_timestamp()` |
-
-### 4.2 Gold fact: `gold.reporting_fact_daily_pricing_gold`
-`DATE_ID`, `STATE_ID`, `MARKET_ID`, `PRODUCT_ID`, `VARIETY_ID`, `ROW_ID` (bigint) | `ARRIVAL_IN_TONNES` decimal(18,2) | `MINIMUM_PRICE`, `MAXIMUM_PRICE`, `MODAL_PRICE` decimal(36,2) | `lakehouse_inserted_date`, `lakehouse_updated_date` timestamp.
-
-### 4.3 Audit table: `process_run_logs.deltalakehouserun`
-| Column | Type | Meaning |
-| --- | --- | --- |
-| `process_name` | string | `daily_pricing_ingest`, `daily_price_silver`, `reportingDimensionTableLoad`, ... |
-| `process_start_time` | timestamp | Start time (for Silver: max `LAKEHOUSE_UPDATED_DATE` loaded = watermark) |
-| `process_end_time` | timestamp | End time |
-| `date_in_file` | date | Pricing date contained in the ingested file |
-| `process_duration` | double | Duration in seconds |
-| `processed_date` | date | Run date |
-| `process_status` | string | `Success` / `success` |
-
-## 5. One-Time Setup (DDL Queries)
-
-Run these saved SQL queries once, in this order, before the first pipeline run:
-
-1. **`prerequisite_single_run`** - creates schema `process_run_logs` and table `deltalakehouserun`.
-2. **`bronze_layer_table`** - creates schema `bronze` and the external CSV table `bronze.daily_pricing` over `abfss://bronze@stoageformarketanalytics.dfs.core.windows.net/daily-pricing/csv` (`delimiter ','`, `header true`).
- * The table was later extended with `arriving_time` and `ingested_time` timestamp columns (column 13 of the CSV is the ingest timestamp written by the ingestion notebook and maps positionally to `arriving_time`).
-3. **`delta_table_silver`** - creates schema `silver` and Delta table `silver.daily_pricing_silver`. Warning: it contains `DROP TABLE IF EXISTS`, so rerunning it wipes Silver.
-4. **`gold_layer`** - creates schema `gold` and the 5 dimension tables plus the fact table. Warning: it also drops and recreates every Gold table.
-
-**Prerequisites**
-* Unity Catalog external location / storage credential granting access to the `stoageformarketanalytics` ADLS Gen2 account.
-* Network access from serverless compute to the Azure Blob HTTP source and the Azure SQL server.
-
-## 6. Ingestion Layer (Source to Bronze)
-
-### 6.1 `Ingestion/capturing-dailydata-HTTP`
-**Purpose:** download one daily pricing CSV from HTTP and append it to the Bronze folder, then write an audit row.
-
-**Widgets / parameters**
-| Widget | Default | Description |
-| --- | --- | --- |
-| `source_file_url` | - | HTTP URL of the CSV file |
-| `source_sink_layer` | - | Bronze ABFSS path (`.../daily-pricing/csv`) |
-| `process_name` | `daily_pricing_ingest` | Name written to the audit log |
-| `date_in_file` | derived | Mode of `DATE_OF_PRICING` in the file |
-| `current_run_date` | today | Processing date |
-| `next_expected_date_in_file` | derived | `max(date_in_file) + 1`, used to compute the next file to fetch |
-
-**Steps**
-1. Capture `process_start_time` and initialise widgets.
-2. Read the CSV with `pandas.read_csv(source_file_url)`.
-3. Derive `date_in_file` as the most frequent `DATE_OF_PRICING`.
-4. Convert to a Spark DataFrame and add `ingested_time = now()`.
-5. Write to Bronze with `mode("append")`, CSV with header.
-6. Compute duration and insert an audit row into `deltalakehouserun` (`date_in_file` parsed as `MM/dd/yyyy`).
-7. Compute `next_expected_date_in_file` (`max(date_in_file) + 1`, format `MM/dd/yyyy`) and expose it as a widget.
-
-### 6.2 `Ingestion/Ingest-Price-ReferenceDB-datasource`
-**Purpose:** generic, parameterised copy of one Azure SQL reference table to Bronze as JSON.
-
-| Widget | Example | Description |
-| --- | --- | --- |
-| `source_table_name` | `masterdata.market_address` | Source table read through JDBC |
-| `pricing_reference_sink_layensme` | `bronze` | Target ADLS container |
-| `reference_sink_storagename` | `stoageformarketanalytics` | Storage account |
-| `sink_folder_name` | `market_address` | Target folder |
-
-**Steps:** build JDBC URL -> `spark.read.format("jdbc")` -> build `abfss://<container>@<account>.dfs.core.windows.net/<folder>` -> write JSON with `mode("overwrite")`.
-
-### 6.3 `Ingestion/capturing-dailydata-HTTP_cloned`
-Development copy of 6.1 (overwrite mode, debug prints, inline DDL). Not referenced by the job.
-
-## 7. Transformation Layer (Bronze to Silver)
-
-Notebook: `Transformations/Trasnsformation_01_csv_to_DeltaTable`
-
-| Cell | Purpose |
+| Column | Description |
 | --- | --- |
-| 1 - Data Type Casting | Preview (`LIMIT 10`) of the typed SELECT used for the load |
-| 2 | `INSERT INTO silver.daily_pricing_silver` with casting, filtered incrementally |
-| 3 | Markdown note: snippet to read `max(LAKEHOUSE_UPDATED_DATE)` |
-| 4 | Inserts the watermark row (`process_name = 'daily_price_silver'`, `process_start_time = max(LAKEHOUSE_UPDATED_DATE)`, `success`) into `deltalakehouserun` |
+| `DATE_OF_PRICING` | Pricing date (`dd/MM/yyyy`) |
+| `ROW_ID` | Source row identifier |
+| `STATE_NAME` | Indian state |
+| `MARKET_NAME` | Market (mandi) name |
+| `PRODUCTGROUP_NAME` | Product group (e.g. Fruits, Vegetables) |
+| `PRODUCT_NAME` | Commodity |
+| `VARIETY` | Commodity variety |
+| `ORIGIN` | Origin code |
+| `ARRIVAL_IN_TONNES` | Arrival quantity in tonnes |
+| `MINIMUM_PRICE` / `MAXIMUM_PRICE` / `MODAL_PRICE` | Price range and most frequent price |
 
-**Incremental logic**
-WHERE bronze.daily_pricing.arriving_time >
-COALESCE(MAX(process_start_time) of successful 'daily_price_silver' runs, '1900-01-01')
-* First run loads everything (watermark defaults to 1900-01-01).
-* Last observed run inserted 90,139 rows into Silver.
+### 2. Reference master data (Azure SQL Database)
 
-**Transformations applied:** date parsing (`dd/MM/yyyy`), INT cast for `ROW_ID`, DECIMAL casts for quantity and prices (`try_cast` returns NULL for bad values instead of failing), and audit timestamps.
+Read with Spark JDBC from schema `masterdata` and landed in Bronze as JSON (full overwrite, one folder per table):
+`market_address`, `country_profile`, `domestic_product_codes`, `exchange_rates`, `global_item_codes`.
 
-## 8. Gold Layer (Reporting Star Schema)
+---
 
-REPORTING_DIM_DATE_GOLD (DATE_ID)
-|
-REPORTING_DIM_STATE_GOLD --- REPORTING_FACT_DAILY_PRICING_GOLD --- REPORTING_DIM_MARKET_GOLD
-(STATE_ID) | | (MARKET_ID)
-REPORTING_DIM_PRODUCT_GOLD REPORTING_DIM_VARIETY_GOLD
-(PRODUCT_ID) (VARIETY_ID)
+## Data Model
 
-### 8.1 Mapping specification - `REPORTING_DIM_STATE_GOLD` (in progress)
-Notebook: `Transformations/New Notebook 2026-12-26 03:20:00`
+All objects live in the Unity Catalog catalog `market-analytics-catalog` (quote the hyphenated name with backticks in SQL).
 
-| Source table | Source column | Target column | Rule | Conditions |
-| --- | --- | --- | --- | --- |
-| `silver.daily_pricing_silver` | `state_name` | `STATE_NAME` | Distinct state names | Only new/changed records, identified with `lakehouse_updated_date` |
-| Derived | - | `STATE_ID` | Running sequence ID per unique state | No duplicate state names; new IDs continue from existing `MAX(STATE_ID)` |
-| Derived | - | `lakehouse_inserted_date` | `current_timestamp()` | |
-| Derived | - | `lakehouse_updated_date` | `current_timestamp()` | |
+### Gold star schema
 
-**Implemented so far**
-* Stage 1: `silver.reporting_dim_state_stage_1` = distinct `STATE_NAME` from Silver where `LAKEHOUSE_INSERTED_DATE` > last successful `reportingDimensionTableLoad` watermark.
+```mermaid
+erDiagram
+    REPORTING_FACT_DAILY_PRICING_GOLD }o--|| REPORTING_DIM_DATE_GOLD : DATE_ID
+    REPORTING_FACT_DAILY_PRICING_GOLD }o--|| REPORTING_DIM_STATE_GOLD : STATE_ID
+    REPORTING_FACT_DAILY_PRICING_GOLD }o--|| REPORTING_DIM_MARKET_GOLD : MARKET_ID
+    REPORTING_FACT_DAILY_PRICING_GOLD }o--|| REPORTING_DIM_PRODUCT_GOLD : PRODUCT_ID
+    REPORTING_FACT_DAILY_PRICING_GOLD }o--|| REPORTING_DIM_VARIETY_GOLD : VARIETY_ID
 
-**Pending:** generate `STATE_ID` (`MAX(STATE_ID) + row_number()`), anti-join against existing dimension, insert into Gold, write the audit row. The same pattern applies to the Market, Product, Variety and Date dimensions, followed by the fact load (lookup of all dimension IDs).
+    REPORTING_FACT_DAILY_PRICING_GOLD {
+        bigint DATE_ID FK
+        bigint STATE_ID FK
+        bigint MARKET_ID FK
+        bigint PRODUCT_ID FK
+        bigint VARIETY_ID FK
+        bigint ROW_ID
+        decimal ARRIVAL_IN_TONNES
+        decimal MINIMUM_PRICE
+        decimal MAXIMUM_PRICE
+        decimal MODAL_PRICE
+        timestamp lakehouse_inserted_date
+        timestamp lakehouse_updated_date
+    }
+    REPORTING_DIM_DATE_GOLD {
+        date CALENDAR_DATE
+        bigint DATE_ID PK
+    }
+    REPORTING_DIM_STATE_GOLD {
+        string STATE_NAME
+        bigint STATE_ID PK
+    }
+    REPORTING_DIM_MARKET_GOLD {
+        string MARKET_NAME
+        bigint MARKET_ID PK
+    }
+    REPORTING_DIM_PRODUCT_GOLD {
+        string PRODUCTGROUP_NAME
+        string PRODUCT_NAME
+        bigint PRODUCT_ID PK
+    }
+    REPORTING_DIM_VARIETY_GOLD {
+        string VARIETY
+        bigint VARIETY_ID PK
+    }
+```
 
-## 9. Incremental Load and Audit Framework
+### Table inventory
 
-All layers share one control table: `process_run_logs.deltalakehouserun`.
-
-| Process name | Written by | Watermark meaning | Read by |
+| Schema | Table | Format | Description |
 | --- | --- | --- | --- |
-| `daily_pricing_ingest` | Ingestion notebook | `date_in_file` = pricing date ingested | Ingestion (next expected file date) |
-| `daily_price_silver` | Transformation notebook cell 4 | `process_start_time` = max Silver `LAKEHOUSE_UPDATED_DATE` | Bronze -> Silver filter on `arriving_time` |
-| `reportingDimensionTableLoad` | Gold dimension notebook (planned) | Last successful dimension load time | Silver -> Gold filter on `LAKEHOUSE_INSERTED_DATE` |
+| `bronze` | `daily_pricing` | External CSV | Raw daily pricing (strings) plus `arriving_time` / `ingested_time` |
+| `silver` | `daily_pricing_silver` | Delta | Typed and cleaned pricing data with audit columns |
+| `silver` | `reporting_dim_<entity>_stage_1/2/3` | Delta | Staging tables for each dimension load |
+| `gold` | `reporting_dim_date_gold` | Delta | Calendar dimension (2023), `DATE_ID` = `yyyyMMdd` |
+| `gold` | `reporting_dim_state_gold` | Delta | 25 states |
+| `gold` | `reporting_dim_market_gold` | Delta | ~1.7 K markets |
+| `gold` | `reporting_dim_product_gold` | Delta | ~215 product group / product combinations |
+| `gold` | `reporting_dim_variety_gold` | Delta | ~430 varieties |
+| `gold` | `reporting_fact_daily_pricing_gold` | Delta | Daily price and arrival measures keyed by dimension IDs |
+| `process_run_logs` | `deltalakehouserun` | Delta | Audit and watermark table for every process |
+| `process_run_logs` | `process_run_log` (+ metric tables) | Delta | Table monitored by Lakehouse Monitoring |
 
-**Pattern per step:** read watermark -> process only newer rows -> write data -> insert audit row with status `success`.
+### Silver transformation rules (`silver.daily_pricing_silver`)
 
-**Useful checks**
-* Latest run per process: `SELECT process_name, max(process_start_time) FROM deltalakehouserun GROUP BY 1`.
-* Ingested days: `SELECT DISTINCT date_in_file FROM deltalakehouserun WHERE process_name = 'daily_pricing_ingest'`.
+| Column | Type | Rule |
+| --- | --- | --- |
+| `DATE_OF_PRICING` | date value | `to_date(DATE_OF_PRICING, 'dd/MM/yyyy')` |
+| `ROW_ID` | int | `CAST` |
+| `STATE_NAME`, `MARKET_NAME`, `PRODUCTGROUP_NAME`, `PRODUCT_NAME`, `VARIETY`, `ORIGIN` | string | as-is |
+| `ARRIVAL_IN_TONNES` | decimal(10,2) | `try_cast` (bad values become NULL) |
+| `MINIMUM_PRICE`, `MAXIMUM_PRICE`, `MODAL_PRICE` | decimal(36,2) | `try_cast` / `cast` |
+| `LAKEHOUSE_INSERTED_DATE`, `LAKEHOUSE_UPDATED_DATE` | timestamp | `current_timestamp()` |
 
-## 10. Orchestration (Lakeflow Job)
+### Fact table mapping (`gold.reporting_fact_daily_pricing_gold`)
 
-**Job:** `Daily_Ingestion_HTTP_Price_Analytics` (job id `335089912905801`)
-
-| Setting | Value |
+| Target column | Source / rule |
 | --- | --- |
-| Trigger | Periodic, every 2 hours (unpaused) |
-| Max concurrent runs | 1 (queueing enabled) |
-| Performance target | Performance optimized (serverless) |
-| Notifications | Email on success and failure to `20mecp01@iiitdmj.ac.in` |
-| Run as | arya651999@gmail.com |
+| `DATE_ID` | Lookup `DATE_OF_PRICING` against `reporting_dim_date_gold.CALENDAR_DATE` |
+| `STATE_ID` | Lookup `STATE_NAME` against `reporting_dim_state_gold` |
+| `MARKET_ID` | Lookup `MARKET_NAME` against `reporting_dim_market_gold` |
+| `PRODUCT_ID` | Lookup `PRODUCTGROUP_NAME` + `PRODUCT_NAME` against `reporting_dim_product_gold` |
+| `VARIETY_ID` | Lookup `VARIETY` against `reporting_dim_variety_gold` |
+| `ROW_ID`, `ARRIVAL_IN_TONNES`, `MINIMUM_PRICE`, `MAXIMUM_PRICE`, `MODAL_PRICE` | Direct mapping |
+| `lakehouse_inserted_date`, `lakehouse_updated_date` | `current_timestamp()` |
 
-**Task DAG**
-Daily_price_Source_Ingest (capturing-dailydata-HTTP, 2 retries, 3 min interval)
-|-- Reference_MasterData -> masterdata.market_address -> /market_address
-|-- Reference_contry_profile -> masterdata.country_profile -> /country_profile
-|-- Reference_domestic_product_codes -> masterdata.domestic_product_codes -> /domestic_product_codes
-|-- Reference_exchange_rates -> masterdata.exchange_rates -> /exchange_rates
-|-- Reference_global_item_codes -> masterdata.global_item_codes -> /global_item_codes
-All reference tasks run `Ingest-Price-ReferenceDB-datasource` in parallel after the daily ingest succeeds.
+---
 
-Note: the Bronze -> Silver and Silver -> Gold notebooks are **not yet** tasks in this job; they are currently run manually.
+## Pipeline Walkthrough
 
-## 11. Monitoring and Alerts
+### 1. Ingestion: Source to Bronze
 
-* **Lakehouse Monitoring** is enabled on `process_run_logs.process_run_log`, producing `process_run_log_profile_metrics` and `process_run_log_drift_metrics`, visualised in the dashboard `process_run_log Monitoring` (folder `databricks_lakehouse_monitoring`). Note that the actively used audit table is `deltalakehouserun`; `process_run_log` currently has 0 rows.
-* **Job email notifications** on success and failure.
-* **SQL alert draft** in `Drafts/New Alert 2026-12-22 01:12:44` (not finalised).
+**`Ingestion/capturing-dailydata-HTTP`**
 
-## 12. How to Run the Project
+1. Read the daily CSV from HTTP with `pandas.read_csv`.
+2. Derive `date_in_file` (most frequent `DATE_OF_PRICING`).
+3. Convert to a Spark DataFrame, add `ingested_time`, and **append** to the Bronze ADLS folder.
+4. Write an audit row (`daily_pricing_ingest`) and compute `next_expected_date_in_file` for the next run.
 
-**First-time setup**
-1. Confirm the Unity Catalog external location for `stoageformarketanalytics` exists and you have READ/WRITE FILES.
-2. Run the queries `prerequisite_single_run`, `bronze_layer_table`, `delta_table_silver`, `gold_layer` (in that order).
+**`Ingest-Price-ReferenceDB-datasource`** (parameterised, reused for 5 tables)
 
-**Daily operation**
-1. The job `Daily_Ingestion_HTTP_Price_Analytics` ingests the daily CSV and the 5 reference tables into Bronze (every 2 hours).
-2. Run `Transformations/Trasnsformation_01_csv_to_DeltaTable` (cells 2 and 4) to load new Bronze rows into Silver and record the watermark.
-3. Run the Gold dimension / fact notebooks (once completed).
-
-**Ad-hoc ingest of a specific day**
-Run `capturing-dailydata-HTTP` manually and set `source_file_url` to `https://retailpricing.blob.core.windows.net/labs/lab1/PW_MW_DR_<ddMMyyyy>.csv` and `source_sink_layer` to the Bronze path.
-
-**Validation queries**
-* Row counts: Bronze vs Silver vs Gold.
-* Nulls after `try_cast` in Silver price columns indicate bad source values.
-* Duplicates: `ROW_ID` + `DATE_OF_PRICING` should be unique in Silver.
-
-## 13. Current Status, Known Issues and Recommendations
-
-| Area | Status |
+| Widget | Example |
 | --- | --- |
-| Bronze ingestion (pricing + reference) | Done, scheduled |
-| Bronze -> Silver | Done, manual run |
+| `source_table_name` | `masterdata.market_address` |
+| `pricing_reference_sink_layensme` | `bronze` |
+| `reference_sink_storagename` | `<storage-account>` |
+| `sink_folder_name` | `market_address` |
+
+Reads the table through JDBC and writes JSON to `abfss://<container>@<storage-account>.dfs.core.windows.net/<folder>` in overwrite mode.
+
+### 2. Transformation: Bronze to Silver
+
+**`Transformations/Trasnsformation_01_csv_to_DeltaTable`**
+
+* `INSERT INTO silver.daily_pricing_silver` with date parsing, numeric casting and audit timestamps.
+* Only Bronze rows with `arriving_time` greater than the last successful `daily_price_silver` watermark are processed.
+* Writes a new watermark row (`max(LAKEHOUSE_UPDATED_DATE)`) to the audit table.
+
+### 3. Gold dimensions: Silver to Gold
+
+Each dimension notebook (`Notebook_dimstate`, `Notebook_dimMarket`, `Notebook_dimproduct`, `Notebook_dimvariety`) follows the same **3-stage SCD Type 1 style pattern**:
+
+| Stage | Table | Logic |
+| --- | --- | --- |
+| 1 | `silver.reporting_dim_<entity>_stage_1` | Distinct business keys from new/changed Silver rows |
+| 2 | `silver.reporting_dim_<entity>_stage_2` | Anti-join against the Gold dimension to keep only new members; assign `ROW_NUMBER()` |
+| 3 | `silver.reporting_dim_<entity>_stage_3` | Add `MAX(<entity>_ID)` already in Gold so new IDs continue the sequence |
+| Load | `gold.reporting_dim_<entity>_gold` | `INSERT` the new members with audit timestamps |
+
+`Notebook_dim_date` generates the calendar with `pandas.date_range`, derives `DATE_ID` as `yyyyMMdd`, and loads `reporting_dim_date_gold`.
+
+### 4. Gold fact: Silver to Gold
+
+**`Transformations/Notebook_reporting_fact_table`**
+
+* Left-joins new Silver rows to all 5 dimensions to resolve surrogate IDs.
+* Inserts into `gold.reporting_fact_daily_pricing_gold`.
+* Records the watermark under process name `reportingFactTableLoad` with status `Completed`.
+
+---
+
+## Incremental Load and Audit Framework
+
+A single control table, `process_run_logs.deltalakehouserun`, drives every incremental step.
+
+| Column | Meaning |
+| --- | --- |
+| `process_name` | Logical process (see below) |
+| `process_start_time` | Start time, or the high-water mark loaded by the process |
+| `process_end_time` | End time |
+| `date_in_file` | Pricing date contained in the ingested file |
+| `process_duration` | Duration in seconds |
+| `processed_date` | Run date |
+| `process_status` | Run status |
+
+| Process name | Written by | Watermark used for |
+| --- | --- | --- |
+| `daily_pricing_ingest` | Ingestion notebook | Next expected file date |
+| `daily_price_silver` | Bronze to Silver notebook | Filtering Bronze on `arriving_time` |
+| `reportingDimensionTableLoad` | Dimension notebooks | Filtering Silver for new dimension members |
+| `reportingFactTableLoad` | Fact notebook | Filtering Silver on `lakehouse_updated_date` |
+
+**Pattern per step:** read watermark, process only newer rows, write data, insert an audit row.
+
+```sql
+-- Latest watermark per process
+SELECT process_name, process_status, max(process_start_time) AS last_watermark
+FROM `market-analytics-catalog`.process_run_logs.deltalakehouserun
+GROUP BY process_name, process_status;
+```
+
+---
+
+## Orchestration
+
+**Lakeflow Job:** `Daily_Ingestion_HTTP_Price_Analytics`
+
+```mermaid
+flowchart LR
+    A[Daily_price_Source_Ingest] --> B1[Reference_MasterData]
+    A --> B2[Reference_contry_profile]
+    A --> B3[Reference_domestic_product_codes]
+    A --> B4[Reference_exchange_rates]
+    A --> B5[Reference_global_item_codes]
+    B1 & B2 & B3 & B4 & B5 --> C[csv_to_delta_table_silver]
+    C --> D1[capturing_cahnges_in_dim_state]
+    C --> D2[capturing_cahnges_in_dim_market]
+    C --> D3[capturing_cahnges_in_dim_product]
+    C --> D4[capturing_cahnges_in_dim_variety]
+```
+
+* Daily ingest task retries twice with a 3-minute interval.
+* The 5 reference loads run in parallel and reuse one parameterised notebook.
+* The 4 dimension loads run in parallel after Silver completes.
+* Email notifications on success and failure.
+* The date dimension (one-time load) and the fact load are currently run manually; adding the fact notebook as a task after the dimension tasks is on the roadmap.
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+* Azure Databricks workspace with Unity Catalog and serverless compute.
+* ADLS Gen2 storage account with a `bronze` container, registered as a Unity Catalog **external location** (READ/WRITE FILES).
+* Network access from Databricks to the Azure Blob HTTP source and to Azure SQL Database.
+* Azure SQL credentials stored in a **Databricks secret scope** (never commit them).
+
+### Setup
+
+1. Clone this repository into a Databricks **Git folder**.
+2. Create the catalog `market-analytics-catalog` (or change the catalog name in the scripts).
+3. Run the setup DDL in order:
+   1. `prerequisite_single_run` - audit schema and table
+   2. `bronze_layer_table` - Bronze schema and external CSV table
+   3. `delta_table_silver` - Silver schema and table
+   4. `gold_layer` - Gold schema, dimensions and fact
+
+   > **Warning:** `delta_table_silver` and `gold_layer` contain `DROP TABLE IF EXISTS`. Do not rerun them after data has been loaded.
+4. Run `Transformations/Notebook_dim_date` once to populate the date dimension.
+5. Create the Lakeflow Job (task graph above), set the notebook widgets, and run it.
+6. Run `Transformations/Notebook_reporting_fact_table` to load the fact table.
+
+### Example analytics query
+
+```sql
+USE CATALOG `market-analytics-catalog`;
+
+SELECT s.STATE_NAME,
+       p.PRODUCT_NAME,
+       d.CALENDAR_DATE,
+       avg(f.MODAL_PRICE)       AS avg_modal_price,
+       sum(f.ARRIVAL_IN_TONNES) AS total_arrival_tonnes
+FROM gold.reporting_fact_daily_pricing_gold f
+JOIN gold.reporting_dim_state_gold   s ON f.STATE_ID   = s.STATE_ID
+JOIN gold.reporting_dim_product_gold p ON f.PRODUCT_ID = p.PRODUCT_ID
+JOIN gold.reporting_dim_date_gold    d ON f.DATE_ID    = d.DATE_ID
+GROUP BY ALL
+ORDER BY d.CALENDAR_DATE, s.STATE_NAME;
+```
+
+---
+
+## Data Quality Checks
+
+* **Row reconciliation:** Silver row count should equal fact row count after each fact load.
+* **Orphan keys:** fact rows with a NULL dimension ID indicate a missing dimension member.
+* **Cast failures:** NULLs in Silver price columns after `try_cast` point to bad source values.
+* **Business rule:** `MINIMUM_PRICE <= MODAL_PRICE <= MAXIMUM_PRICE`.
+* **Uniqueness:** `ROW_ID` + `DATE_OF_PRICING` should be unique in Silver.
+
+---
+
+## Current Status
+
+| Component | Status |
+| --- | --- |
+| Bronze ingestion (pricing + reference data) | Done, orchestrated |
+| Bronze to Silver | Done, orchestrated |
 | Gold DDL | Done |
-| Gold dimension loads | In progress (State stage 1 only) |
-| Gold fact load | Not started |
+| Gold dimensions (Date, State, Market, Product, Variety) | Done (Date is a one-time load) |
+| Gold fact load | Done, incremental, run manually |
+| Fact load in job | Planned |
+| BI dashboard | Planned |
 
-**Known issues**
-1. **Hard-coded credentials:** the JDBC URL in `Ingest-Price-ReferenceDB-datasource` contains a plain-text user and password. Move them to a Databricks secret scope (`dbutils.secrets.get`) or use a Unity Catalog connection (Lakehouse Federation), and rotate the password.
-2. **Static source URL in job:** `source_file_url` is fixed to `PW_MW_DR_01012023.csv`, so every 2-hour run re-ingests the same day and appends duplicates to Bronze (978,652 Bronze rows vs 154,524 Silver rows). Build the URL dynamically from `next_expected_date_in_file` (e.g. a preceding task that sets a task value).
-3. **Positional column mapping:** the Bronze CSV table relies on column 13 of the files mapping to `arriving_time`; a schema change in the file breaks the Silver filter. Consider Auto Loader into a Delta Bronze table with explicit schema.
-4. **Destructive DDL:** `delta_table_silver` and `gold_layer` contain `DROP TABLE IF EXISTS`; do not rerun them after data is loaded.
-5. **Silver `DATE_OF_PRICING` is string** although it holds a parsed date; change to `DATE` type.
-6. **Status casing inconsistency:** ingestion writes `Success`, Silver writes `success`; filters are case-sensitive.
-7. **Silver watermark** is written from `max(LAKEHOUSE_UPDATED_DATE)` (load time) but compared to Bronze `arriving_time` (ingest time); these come from different clocks. Prefer storing `max(arriving_time)` of the rows loaded.
-8. **No deduplication** in Bronze -> Silver; consider `MERGE` on `DATE_OF_PRICING` + `ROW_ID`.
-9. Notebook name typo: `Trasnsformation_01_csv_to_DeltaTable`; default-named Gold notebook should be renamed (e.g. `Transformation_02_Reporting_Dimension_Tables`).
+---
 
-## 14. Roadmap / Next Steps
+## Known Limitations and Improvements
 
-1. Finish `REPORTING_DIM_STATE_GOLD` load (ID generation, insert, audit row), then replicate for Market, Product, Variety and Date dimensions.
-2. Build the fact load `REPORTING_FACT_DAILY_PRICING_GOLD` joining Silver to all dimensions.
-3. Add Silver and Gold notebooks as downstream tasks in the Lakeflow Job.
-4. Model the Bronze reference JSON (market address, exchange rates, product codes) into Silver / Gold to enrich the fact table.
-5. Fix the known issues in section 13 (secrets, dynamic file date, dedup).
-6. Build an AI/BI dashboard on the Gold star schema (price trends by state, market and product).
-7. Optionally migrate the flow to Lakeflow Spark Declarative Pipelines with expectations for data quality.
-If you need any tweaks before saving this as README.md, let me know your preferred:
-• Anchor links in the Table of Contents (so GitHub/repo viewers can jump straight to sections)
-• Fence formatting for the ASCII diagrams (text instead of blank fences)
-• Redactions for emails, job IDs, or paths before committing publicly
-AI can make mistakes, so double-check responses 
+1. **Secrets:** move the JDBC user and password to a Databricks secret scope (`dbutils.secrets.get`) or a Unity Catalog connection.
+2. **Static source file URL:** build the daily file URL dynamically from `next_expected_date_in_file` (for example via job task values) to avoid re-ingesting the same day and duplicating Bronze rows.
+3. **Bronze schema:** the external CSV table relies on positional columns; Auto Loader into a Delta Bronze table with an explicit schema would be more robust.
+4. **Deduplication:** use `MERGE` on `DATE_OF_PRICING` + `ROW_ID` in Silver and on the fact business key in Gold.
+5. **Status values:** standardise `process_status` values (`Success`, `success`, `Completed`) across processes.
+6. **Dimension watermark:** dimension notebooks read the `reportingDimensionTableLoad` watermark but do not write it yet; add the audit insert so each run only scans new Silver rows.
+7. **Date dimension coverage:** the calendar covers 2023 only; extend it as new pricing dates arrive.
+8. **Data types:** store Silver `DATE_OF_PRICING` as `DATE` instead of string.
+9. **Naming:** fix the `Trasnsformation_01` typo and standardise task keys (`capturing_cahnges_*`).
 
+---
+
+## Roadmap
+
+* Add the fact load as a downstream task in the Lakeflow Job.
+* Model the Bronze reference JSON (market address, exchange rates, product codes) into Silver and Gold to enrich the fact table.
+* Build an AI/BI dashboard on the Gold star schema (price trends by state, market and product).
+* Add data quality expectations and alerts on the audit table.
+* Migrate the flow to Lakeflow Spark Declarative Pipelines and package it as a Declarative Automation Bundle for CI/CD.
+
+---
+
+## Author
+
+**Abhishek Singh** - Data Engineer
+
+Feel free to open an issue or pull request with suggestions.
+
+## License
+
+This project is licensed under the terms of the [LICENSE](LICENSE) file in this repository.
